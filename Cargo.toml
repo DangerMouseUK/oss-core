@@ -9,7 +9,7 @@ version = "0.1.0-dev10"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-repository = "https://github.com/DangerMouseUK/oss-core"
+repository = "https://github.com/osubspace/oss-core"
 
 [workspace.dependencies]
 oss-proto = { path = "crates/oss-proto", version = "0.1.0-dev10" }
