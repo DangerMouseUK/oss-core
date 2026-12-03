@@ -393,6 +393,13 @@ impl Packer {
     }
 }
 
+/// How many time-sync measurements the clock offset is averaged over. The
+/// original client averages its recent measurements rather than taking each one
+/// as it comes (nullspace keeps 32, `Connection.cpp`, MIT): one round trip that
+/// happens to be lopsided would otherwise move the whole clock by its error,
+/// every remote ship with it, every five seconds.
+const SYNC_SAMPLES: usize = 32;
+
 /// Server time in ticks (1/100 s), 31 bits as the protocol uses.
 pub fn ticks(now_ms: u64) -> u32 {
     ((now_ms / 10) as u32) & 0x7FFF_FFFF
@@ -443,6 +450,10 @@ pub struct Connection {
     // Time sync.
     next_sync: Option<u64>,
     clock_offset: i32,
+    /// The last [`SYNC_SAMPLES`] offsets measured, oldest overwritten first;
+    /// `clock_offset` is their mean.
+    sync_samples: [i32; SYNC_SAMPLES],
+    sync_count: usize,
     sync_rtt: Option<u32>,
     peer_counts: Option<(u32, u32)>,
     // Output.
@@ -501,6 +512,8 @@ impl Connection {
             next_transfer: 1,
             next_sync: None,
             clock_offset: 0,
+            sync_samples: [0; SYNC_SAMPLES],
+            sync_count: 0,
             sync_rtt: None,
             peer_counts: None,
             transmit: VecDeque::new(),
@@ -1039,7 +1052,12 @@ impl Connection {
         if offset.abs() <= 10 {
             offset = 0;
         }
-        self.clock_offset = offset;
+        self.sync_samples[self.sync_count % SYNC_SAMPLES] = offset;
+        self.sync_count += 1;
+        let n = self.sync_count.min(SYNC_SAMPLES);
+        // Offsets are differences of two 31-bit clocks, so the sum of 32 fits an i64.
+        let sum: i64 = self.sync_samples[..n].iter().map(|&o| o as i64).sum();
+        self.clock_offset = (sum / n as i64) as i32;
         self.sync_rtt = Some(rtt);
     }
 

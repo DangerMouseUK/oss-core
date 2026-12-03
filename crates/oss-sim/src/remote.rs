@@ -331,6 +331,75 @@ mod tests {
         assert!(!w.ships[w.ship_index(7).unwrap()].is_alive());
     }
 
+    /// A remote ship is carried along its reported velocity and nothing else, as
+    /// the original clients do. It used to run the local ship's physics, whose
+    /// top-speed cap (the ship's *initial* speed, since a remote ship never gets
+    /// prizes) braked anyone flying faster -- afterburner, speed prizes -- between
+    /// every report, and the next report pulled it forward again.
+    #[test]
+    fn a_remote_ship_keeps_its_reported_speed() {
+        let mut w = world();
+        let i = w.add_remote_ship(7, 0, 1);
+        let initial = w.settings.ships[0].initial_speed as i32;
+        let fast = initial + 1500;
+        let st = RemoteState {
+            x: 4000,
+            y: 8000,
+            x_speed: fast,
+            direction: 10,
+            toggles: toggle::STEALTH | toggle::CLOAK,
+            energy: Some(5),
+            ..Default::default()
+        };
+        w.set_remote_state(i, &st, 0);
+        let start = w.ships[i].pos;
+        for _ in 0..100 {
+            w.step(&[]);
+        }
+        let s = &w.ships[i];
+        // 100 ticks = 1 s = a tenth of the per-10-s speed.
+        assert_eq!(s.pos.x - start.x, fast as i64 * POS_SCALE / 10);
+        assert_eq!(s.pos.y, start.y);
+        assert_eq!(s.vel, Vel::from_wire(fast, 0));
+        // Toggles and energy are what the report said, not this world's upkeep.
+        assert_eq!(s.toggles, toggle::STEALTH | toggle::CLOAK);
+        assert_eq!(s.energy, 5_000);
+        assert_eq!(s.rotation, 10_000);
+    }
+
+    /// A correction glide that meets a wall bounces with the ship, the way its
+    /// velocity does (nullspace reflects its lerp velocity too), rather than being
+    /// dropped and leaving the ship short of where the report put it.
+    #[test]
+    fn a_remote_ships_glide_bounces_with_it() {
+        let mut map = TileMap::empty();
+        for y in 0..1024 {
+            map.set(520, y, 1);
+        }
+        let mut w = World::new(map, ArenaSettings::default(), 1);
+        let i = w.add_remote_ship(7, 0, 1);
+        let at = |x| RemoteState {
+            x,
+            y: 8000,
+            x_speed: 0,
+            ..Default::default()
+        };
+        w.set_remote_state(i, &at(8260), 0);
+        // A small correction toward the wall at x = 8320.
+        w.set_remote_state(i, &at(8312), 0);
+        assert!(w.ships[i].lerp_ticks > 0 && w.ships[i].lerp.x > 0);
+        let mut bounced = false;
+        for _ in 0..20 {
+            bounced |= w
+                .step(&[])
+                .iter()
+                .any(|e| matches!(e, Event::WallBounce { .. }));
+        }
+        assert!(bounced, "the glide reaches the wall");
+        assert!(w.ships[i].lerp.x < 0, "and is reflected by it");
+        assert!(w.ships[i].pos.pixels().x < 8320);
+    }
+
     #[test]
     fn remote_bullets_hit_the_local_ship() {
         let mut w = world();

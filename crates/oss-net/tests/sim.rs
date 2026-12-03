@@ -370,6 +370,50 @@ fn time_sync_estimates_server_clock() {
     assert!(peer.is_some());
 }
 
+/// On a jittery link each time sync is off by however lopsided its round trip
+/// happened to be. The estimate averages the recent measurements, as the
+/// original client does, instead of jumping to each one in turn: every jump
+/// moves every remote ship on screen by its speed times the jump.
+#[test]
+fn time_sync_does_not_jump_with_each_jittery_sample() {
+    let net = Net {
+        loss: 0,
+        dup: 0,
+        min_delay: 30,
+        jitter: 120,
+    };
+    let mut sim = Sim::new(11, net, true);
+    sim.connect();
+    sim.run_until(20_000, |s| s.client.sync_rtt_ticks().is_some());
+    // A minute of syncs to fill the average, then watch the next two minutes.
+    for _ in 0..6_000 {
+        sim.step();
+    }
+    let error = |s: &Sim| s.client.server_ticks(s.client_now()) as i64 - ticks(s.now) as i64;
+    let mut last = error(&sim);
+    let mut worst_step = 0;
+    let mut worst_error = 0;
+    for _ in 0..12_000 {
+        sim.step();
+        let e = error(&sim);
+        worst_step = worst_step.max((e - last).abs());
+        worst_error = worst_error.max(e.abs());
+        last = e;
+    }
+    // The clock itself advances one tick per 10 ms step, so a step of 1 is the
+    // tick boundary moving; anything more is the estimate changing.
+    assert!(
+        worst_step <= 2,
+        "the clock estimate stepped by {worst_step} ticks at one sync"
+    );
+    // And averaging leaves no standing error: the old raw samples were up to 5
+    // ticks off on this link, the mean is within 2.
+    assert!(
+        worst_error <= 3,
+        "the clock estimate was {worst_error} ticks off"
+    );
+}
+
 #[test]
 fn disconnects() {
     let net = Net {

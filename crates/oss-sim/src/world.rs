@@ -545,6 +545,18 @@ impl World {
             return;
         }
 
+        // A ship driven by the network is not flown here: its own client simulates it,
+        // and this world only carries the last report forward along the reported
+        // velocity, off the walls, with the correction glide (nullspace
+        // `PlayerManager::SimulatePlayer`, MIT). No thrust, no top-speed cap, no
+        // gravity, no energy or toggle upkeep: capping a ship that is flying faster
+        // than its initial speed (afterburner, speed prizes) slowed it between every
+        // report and pulled it forward again at the next one.
+        if ship.remote {
+            self.move_ship(index, events);
+            return;
+        }
+
         let s = self.settings.ships[ship.kind as usize];
         self.toggles(index, input, events);
         let ship = &mut self.ships[index];
@@ -699,29 +711,10 @@ impl World {
         self.fire_weapons(index, input, events);
 
         // --- Movement and wall collision --------------------------------------------
-        let bounce = self.settings.bounce_factor.max(1) as i64;
-        let terrain = Terrain {
-            map: &self.map,
-            bricks: &self.bricks,
-        };
-        let ship = &mut self.ships[index];
-        let radius = s.radius_pixels();
-        let bx = move_axis(&terrain, ship, radius, 0, bounce);
-        let by = move_axis(&terrain, ship, radius, 1, bounce);
-        if ship.lerp_ticks > 0 {
-            ship.lerp_ticks -= 1;
-            if bx || by {
-                ship.lerp_ticks = 0;
-            }
-        }
-        if bx || by {
-            events.push(Event::WallBounce {
-                ship: ship.id,
-                speed: ship.vel.length() / VEL_SCALE as i64,
-            });
-        }
+        self.move_ship(index, events);
 
         // Wormholes send you back to spawn with 20% energy left (Continuum behaviour).
+        let ship = &mut self.ships[index];
         let p = ship.pos.pixels();
         if !ship.remote && self.map.tile_at_pixel(p.x, p.y) == tile::WORMHOLE {
             let energy = (ship.energy - ship.energy * 4 / 5).max(ENERGY_SCALE);
@@ -748,6 +741,29 @@ impl World {
             let (id, to) = (moved.id, moved.pos);
             self.ships[index] = moved;
             events.push(Event::Warped { ship: id, from, to });
+        }
+    }
+
+    /// One tick of movement along the ship's velocity (plus a remote ship's
+    /// correction glide), bouncing off walls.
+    fn move_ship(&mut self, index: usize, events: &mut Vec<Event>) {
+        let bounce = self.settings.bounce_factor.max(1) as i64;
+        let terrain = Terrain {
+            map: &self.map,
+            bricks: &self.bricks,
+        };
+        let ship = &mut self.ships[index];
+        let radius = self.settings.ships[ship.kind as usize % 8].radius_pixels();
+        let bx = move_axis(&terrain, ship, radius, 0, bounce);
+        let by = move_axis(&terrain, ship, radius, 1, bounce);
+        if ship.lerp_ticks > 0 {
+            ship.lerp_ticks -= 1;
+        }
+        if bx || by {
+            events.push(Event::WallBounce {
+                ship: ship.id,
+                speed: ship.vel.length() / VEL_SCALE as i64,
+            });
         }
     }
 
@@ -840,12 +856,18 @@ pub(crate) fn move_axis(
     }
     ship.pos = previous;
     let damp = |c: i32| (c as i64 * 16 / bounce) as i32;
+    // A remote ship's correction glide bounces with it, as its velocity does
+    // (nullspace `SimulateAxis`), so the glide still lands where the report said.
     if axis == 0 {
         ship.vel.x = -damp(ship.vel.x);
         ship.vel.y = damp(ship.vel.y);
+        ship.lerp.x = -damp(ship.lerp.x);
+        ship.lerp.y = damp(ship.lerp.y);
     } else {
         ship.vel.y = -damp(ship.vel.y);
         ship.vel.x = damp(ship.vel.x);
+        ship.lerp.y = -damp(ship.lerp.y);
+        ship.lerp.x = damp(ship.lerp.x);
     }
     true
 }
