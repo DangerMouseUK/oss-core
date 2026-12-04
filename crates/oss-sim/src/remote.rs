@@ -26,6 +26,25 @@ pub const SILENT_TICKS: u32 = 200;
 /// other players, `ShipController` for your own, MIT).
 pub const EXPLOSION_TICKS: u32 = 80;
 
+/// How long a killed ship stays dead, yours or another player's: the arena's
+/// enter delay and the explosion.
+///
+/// With an enter delay of 0 it is 0, as before the explosion was added: you
+/// respawn at once, and another player shows again at their next report. The
+/// step from 0 to 81 ticks at an enter delay of 1 is meant: only 0 is kept as
+/// it was. What
+/// the original client does there is not confirmed. The candidates: respawn at
+/// once (this); respawn after the explosion; or, as nullspace does (MIT), never
+/// respawn on its own, the ship live again where it died once the explosion is
+/// over.
+pub fn death_hide(enter_delay: u32) -> u32 {
+    if enter_delay == 0 {
+        0
+    } else {
+        enter_delay.wrapping_add(EXPLOSION_TICKS)
+    }
+}
+
 /// What a weapon packet says was fired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteWeaponKind {
@@ -141,7 +160,7 @@ impl World {
 
         let tick = self.tick;
         let since_stamp = age_ticks.saturating_sub(latency_ticks);
-        let longest_hide = self.settings.enter_delay.wrapping_add(EXPLOSION_TICKS);
+        let longest_hide = death_hide(self.settings.enter_delay);
         let ship = &mut self.ships[index];
         ship.heard_tick = tick.wrapping_sub(since_stamp);
         ship.rotation = (st.direction as u32 % 40) * 1000;
@@ -192,7 +211,7 @@ impl World {
     /// seen) gets the same hide, so a report sent before the kill can't show it;
     /// only a ship that was shown explodes.
     pub fn kill_ship(&mut self, id: u16, killer: u16, events: &mut Vec<Event>) {
-        let hidden = self.settings.enter_delay.wrapping_add(EXPLOSION_TICKS);
+        let hidden = death_hide(self.settings.enter_delay);
         let tick = self.tick;
         let Some(ship) = self
             .ships
@@ -653,23 +672,45 @@ mod tests {
         assert!(w.ships[i].is_alive(), "and the next good one shows it");
     }
 
-    /// With no enter delay a killed ship is still hidden for the explosion.
+    /// With no enter delay, as before the explosion was added: another player
+    /// killed shows again at their next report, and your own ship respawns at
+    /// once. What the original does here is unconfirmed (see [`death_hide`]).
     #[test]
-    fn with_no_enter_delay_the_explosion_still_hides() {
+    fn with_no_enter_delay_nothing_waits_for_the_explosion() {
         let mut w = world();
         w.settings.enter_delay = 0;
         let i = w.add_remote_ship(7, 2, 1);
         w.set_remote_state(i, &at(8000), 0);
-        let killed_at = w.tick;
         w.kill_ship(7, 3, &mut Vec::new());
-        while w.tick.wrapping_sub(killed_at) < EXPLOSION_TICKS - 1 {
-            w.step(&[]);
-        }
-        w.set_remote_state(i, &at(8100), 0);
-        assert!(!w.ships[i].is_alive(), "79 ticks after");
         w.step(&[]);
         w.set_remote_state(i, &at(8100), 0);
-        assert!(w.ships[i].is_alive(), "80 ticks after");
+        assert!(w.ships[i].is_alive(), "shown at the next report");
+
+        let me = w.add_ship(1, 0, 0);
+        w.ships[me].pos = Pos::from_pixels(8000, 8000);
+        w.ships[me].energy = 1_000;
+        let r = w.add_remote_ship(2, 0, 1);
+        w.set_remote_state(r, &at(7900), 0);
+        w.fire_remote(r, gun(), &mut Vec::new());
+        let mut killed_at = None;
+        for _ in 0..100 {
+            let ev = w.step(&[ShipInput::default(); 3]);
+            if ev
+                .iter()
+                .any(|e| matches!(e, Event::ShipKilled { ship: 1, .. }))
+            {
+                killed_at = Some(w.tick);
+                break;
+            }
+        }
+        let killed_at = killed_at.expect("killed");
+        assert_eq!(
+            w.ships[me].state,
+            ShipState::Dead {
+                respawn_tick: killed_at
+            },
+            "your own ship respawns at once"
+        );
     }
 
     /// A ship killed while hidden (silent, or not seen yet) gets the same hide, so
@@ -761,12 +802,13 @@ mod tests {
         let killed_at = w.tick;
         w.kill_ship(8, 3, &mut Vec::new());
 
-        // Forward 5000: 7 was heard just now, 8 is still hidden for its full time.
+        // Forward 5000: 7 was heard just now; 8's hide ran out in the time
+        // jumped over, and its next report shows it.
         w.move_clock(w.tick + 5_000);
         w.step(&[]);
         assert!(w.ships[i].is_alive());
         w.set_remote_state(j, &at(9100), 0);
-        assert!(!w.ships[j].is_alive(), "still within the hide");
+        assert!(w.ships[j].is_alive(), "the hide is over");
 
         // Back 5000: 7's silence still counts from its last report.
         w.move_clock(w.tick - 5_000);
@@ -776,5 +818,53 @@ mod tests {
         assert!(w.ships[i].is_alive(), "199 ticks of silence");
         w.step(&[]);
         assert!(!w.ships[i].is_alive(), "200");
+    }
+
+    /// A jump back leaves a killed ship hidden for the rest of its hide, measured
+    /// on the moved clock.
+    #[test]
+    fn a_jump_back_keeps_the_rest_of_a_kill_hide() {
+        let mut w = world();
+        w.settings.enter_delay = 100;
+        let j = w.add_remote_ship(8, 2, 1);
+        w.set_remote_state(j, &at(9000), 0);
+        w.kill_ship(8, 3, &mut Vec::new());
+        for _ in 0..30 {
+            w.step(&[]);
+        }
+        // 150 of the 180 left; the clock moves back 1000.
+        w.move_clock(w.tick.wrapping_sub(1_000));
+        for _ in 0..149 {
+            w.step(&[]);
+        }
+        w.set_remote_state(j, &at(9100), 0);
+        assert!(!w.ships[j].is_alive(), "one tick of the hide left");
+        w.step(&[]);
+        w.set_remote_state(j, &at(9100), 0);
+        assert!(w.ships[j].is_alive());
+    }
+
+    /// Hidden for silence, a ship keeps its last velocity (it isn't moved), so a
+    /// kill that follows still knows whether it was moving.
+    #[test]
+    fn a_silent_ship_keeps_its_last_velocity() {
+        let mut w = world();
+        let i = w.add_remote_ship(7, 2, 1);
+        w.set_remote_state(
+            i,
+            &RemoteState {
+                x_speed: 1000,
+                ..at(8000)
+            },
+            0,
+        );
+        for _ in 0..SILENT_TICKS {
+            w.step(&[]);
+        }
+        assert!(!w.ships[i].is_alive());
+        assert_ne!(w.ships[i].vel, Vel::default());
+        let at_hide = w.ships[i].pos;
+        w.step(&[]);
+        assert_eq!(w.ships[i].pos, at_hide, "not moved");
     }
 }

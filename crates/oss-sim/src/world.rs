@@ -283,16 +283,18 @@ impl World {
     }
 
     /// Moves the clock to `tick` during play: a jump to the server's after a long
-    /// stall, or a clock resync. Remote ships' last-heard ticks and hide deadlines
-    /// move with it, so a jump forward doesn't hide every ship as silent and a jump
-    /// back doesn't leave a silent ship flying on, or a killed one hidden, for the
-    /// length of the jump.
+    /// stall, or a clock resync. Remote ships' last-heard ticks move with it either
+    /// way, so a jump forward doesn't hide every ship as silent and a jump back
+    /// doesn't leave a silent ship flying on for the length of the jump. A killed
+    /// ship's hide moves only with a jump back: forward, that time has really
+    /// passed, and the hide may be over.
     pub fn move_clock(&mut self, tick: u32) {
         let delta = tick.wrapping_sub(self.tick);
+        let back = (delta as i32) < 0;
         self.tick = tick;
         for ship in self.ships.iter_mut().filter(|s| s.remote) {
             ship.heard_tick = ship.heard_tick.wrapping_add(delta);
-            if let ShipState::Dead { respawn_tick } = &mut ship.state {
+            if back && let ShipState::Dead { respawn_tick } = &mut ship.state {
                 *respawn_tick = respawn_tick.wrapping_add(delta);
             }
         }
@@ -573,8 +575,9 @@ impl World {
             // packets): hidden until its next report rather than flown on as a ghost
             // and snapped back when that report comes.
             if tick.wrapping_sub(ship.heard_tick) as i32 >= crate::remote::SILENT_TICKS as i32 {
+                // Its velocity stays as last reported: hidden, it isn't moved,
+                // and a kill that follows still sees whether it was moving.
                 ship.state = ShipState::Dead { respawn_tick: tick };
-                ship.vel = Vel::default();
                 ship.lerp_ticks = 0;
                 return;
             }
