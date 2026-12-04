@@ -127,7 +127,9 @@ impl World {
     /// The report is kept but the ship is not shown when:
     /// - it was killed and its respawn time has not come (the arena's enter delay
     ///   and the explosion): a report sent before the kill and passed on after it
-    ///   would otherwise put the ship back, alive, where it died;
+    ///   would otherwise put the ship back, alive, where it died. A report with the
+    ///   flash bit sent after the kill is the player back (a respawn flashes), and
+    ///   ends the hide early;
     /// - the report is already [`SILENT_TICKS`] old by its stamp.
     ///
     /// Kept, a shot fired with the report leaves from where the report says and not
@@ -166,9 +168,18 @@ impl World {
         ship.rotation = (st.direction as u32 % 40) * 1000;
         // A respawn time further ahead than any hide is from a clock that has since
         // moved back: taken as passed, or the ship could stay hidden for as long.
+        // A report with the flash bit sent after the kill is the player back in
+        // the game (a respawn flashes), and ends the hide however much of it is
+        // left: the hide is only a guess at when they return, and real players
+        // were seen back 0.14-0.3 s after it ran out, every one of them flashing.
+        // One sent before the kill (a warp just before dying) doesn't.
+        let sent = tick.wrapping_sub(since_stamp);
+        let flashing = st.toggles & toggle::FLASH != 0;
         let killed = matches!(ship.state, ShipState::Dead { respawn_tick } if {
             let left = respawn_tick.wrapping_sub(tick) as i32;
-            left > 0 && left as u32 <= longest_hide
+            let killed_at = respawn_tick.wrapping_sub(longest_hide);
+            let back = flashing && sent.wrapping_sub(killed_at) as i32 > 0;
+            left > 0 && left as u32 <= longest_hide && !back
         });
         if killed || since_stamp >= SILENT_TICKS {
             if !killed {
@@ -866,5 +877,56 @@ mod tests {
         let at_hide = w.ships[i].pos;
         w.step(&[]);
         assert_eq!(w.ships[i].pos, at_hide, "not moved");
+    }
+
+    /// A report with the flash bit (a respawn) ends a kill hide early; one
+    /// without it doesn't.
+    #[test]
+    fn a_flashing_report_ends_a_kill_hide() {
+        let mut w = world();
+        w.settings.enter_delay = 300;
+        let i = w.add_remote_ship(7, 2, 1);
+        w.set_remote_state(i, &at(8000), 0);
+        w.kill_ship(7, 3, &mut Vec::new());
+        for _ in 0..100 {
+            w.step(&[]);
+        }
+        w.set_remote_state(i, &at(8100), 0);
+        assert!(!w.ships[i].is_alive(), "no flash: still hidden");
+        w.set_remote_state(
+            i,
+            &RemoteState {
+                toggles: toggle::FLASH,
+                ..at(6000)
+            },
+            0,
+        );
+        assert!(w.ships[i].is_alive(), "flash: back");
+        assert_eq!(w.ships[i].pos.pixels(), Vec2::new(6000, 8000));
+    }
+
+    /// A flashing report sent before the kill (a warp just before dying), passed
+    /// on after it, does not end the hide.
+    #[test]
+    fn a_flash_sent_before_the_kill_does_not_end_the_hide() {
+        let mut w = world();
+        w.settings.enter_delay = 300;
+        let i = w.add_remote_ship(7, 2, 1);
+        w.set_remote_state(i, &at(8000), 0);
+        w.kill_ship(7, 3, &mut Vec::new());
+        for _ in 0..10 {
+            w.step(&[]);
+        }
+        // Stamped 30 ticks ago: 20 before the kill.
+        w.place_remote(
+            i,
+            &RemoteState {
+                toggles: toggle::FLASH,
+                ..at(6000)
+            },
+            30,
+            0,
+        );
+        assert!(!w.ships[i].is_alive());
     }
 }

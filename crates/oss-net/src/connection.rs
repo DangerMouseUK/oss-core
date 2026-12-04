@@ -400,6 +400,10 @@ impl Packer {
 /// every remote ship with it, every five seconds.
 const SYNC_SAMPLES: usize = 32;
 
+/// A time sync whose round trip is more than twice the quickest recent one and
+/// this many ticks besides (100 ms) is left out of the clock estimate.
+const SYNC_RTT_SLACK: u32 = 10;
+
 /// Server time in ticks (1/100 s), 31 bits as the protocol uses.
 pub fn ticks(now_ms: u64) -> u32 {
     ((now_ms / 10) as u32) & 0x7FFF_FFFF
@@ -453,6 +457,8 @@ pub struct Connection {
     /// The last [`SYNC_SAMPLES`] offsets measured, oldest overwritten first;
     /// `clock_offset` is their mean.
     sync_samples: [i32; SYNC_SAMPLES],
+    /// The round trip of each sample in `sync_samples`.
+    sync_rtts: [u32; SYNC_SAMPLES],
     sync_count: usize,
     sync_rtt: Option<u32>,
     peer_counts: Option<(u32, u32)>,
@@ -513,6 +519,7 @@ impl Connection {
             next_sync: None,
             clock_offset: 0,
             sync_samples: [0; SYNC_SAMPLES],
+            sync_rtts: [0; SYNC_SAMPLES],
             sync_count: 0,
             sync_rtt: None,
             peer_counts: None,
@@ -1052,12 +1059,28 @@ impl Connection {
         if offset.abs() <= 10 {
             offset = 0;
         }
-        self.sync_samples[self.sync_count % SYNC_SAMPLES] = offset;
+        let slot = self.sync_count % SYNC_SAMPLES;
+        self.sync_samples[slot] = offset;
+        self.sync_rtts[slot] = rtt;
         self.sync_count += 1;
         let n = self.sync_count.min(SYNC_SAMPLES);
+        // An answer read late (the client stalled while it was in the socket)
+        // looks like a long round trip, and three fifths of that is taken as the
+        // way out: the clock would be pulled back by most of the stall, and stay
+        // pulled for minutes in the average. So the average takes only samples
+        // whose round trip is close to the quickest of the last few. Every sample
+        // is kept with its round trip, so one taken first (alone, it was the
+        // quickest) drops out as soon as a quicker one comes, and a link that
+        // really has got slower is followed once its fast samples have aged out.
+        let quickest = self.sync_rtts[..n].iter().copied().min().unwrap_or(rtt);
+        let limit = quickest.saturating_mul(2).saturating_add(SYNC_RTT_SLACK);
         // Offsets are differences of two 31-bit clocks, so the sum of 32 fits an i64.
-        let sum: i64 = self.sync_samples[..n].iter().map(|&o| o as i64).sum();
-        self.clock_offset = (sum / n as i64) as i32;
+        let (sum, taken) = self.sync_samples[..n]
+            .iter()
+            .zip(&self.sync_rtts[..n])
+            .filter(|&(_, &r)| r <= limit)
+            .fold((0i64, 0i64), |(sum, k), (&o, _)| (sum + o as i64, k + 1));
+        self.clock_offset = (sum / taken.max(1)) as i32;
         self.sync_rtt = Some(rtt);
     }
 

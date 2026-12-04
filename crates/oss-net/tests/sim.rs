@@ -66,6 +66,9 @@ struct Sim {
     s2c: Link,
     client_events: Vec<Event>,
     server_events: Vec<Event>,
+    /// Until then the client is stalled: it reads and sends nothing, and its
+    /// socket keeps what arrives.
+    frozen_until: u64,
 }
 
 impl Sim {
@@ -94,6 +97,7 @@ impl Sim {
             s2c: Link::default(),
             client_events: Vec::new(),
             server_events: Vec::new(),
+            frozen_until: 0,
         }
     }
 
@@ -104,13 +108,18 @@ impl Sim {
     fn step(&mut self) {
         self.now += 10;
         let cn = self.client_now();
-        for d in self.s2c.due(self.now) {
-            self.client.handle_datagram(cn, &d);
+        let frozen = self.now < self.frozen_until;
+        if !frozen {
+            for d in self.s2c.due(self.now) {
+                self.client.handle_datagram(cn, &d);
+            }
         }
         for d in self.c2s.due(self.now) {
             self.server.handle_datagram(self.now, ADDR, &d);
         }
-        self.client.tick(cn);
+        if !frozen {
+            self.client.tick(cn);
+        }
         self.server.tick(self.now);
         while let Some(d) = self.client.poll_transmit() {
             self.c2s.push(&mut self.rng, self.net, self.now, d);
@@ -412,6 +421,82 @@ fn time_sync_does_not_jump_with_each_jittery_sample() {
         worst_error <= 3,
         "the clock estimate was {worst_error} ticks off"
     );
+}
+
+/// Steps until a time-sync request has just gone out, so that a stall that starts
+/// now leaves its answer to be read late.
+fn until_a_sync_is_in_flight(sim: &mut Sim) {
+    for _ in 0..1_000 {
+        sim.step();
+        if sim
+            .c2s
+            .q
+            .iter()
+            .any(|(_, d)| d.len() >= 2 && d[0] == 0 && d[1] == 5)
+        {
+            return;
+        }
+    }
+    panic!("no time-sync request in 10 s");
+}
+
+/// A client that stalls while a time-sync answer is in its socket reads the
+/// answer late. Taken as it came, the stall counted as round trip and pulled the
+/// clock back: 13 ticks after a 1.1 s stall early on, 25 after 2.0 s, still 5
+/// behind 25 s later. Left out, the clock stays where it was.
+#[test]
+fn a_time_sync_answer_read_after_a_stall_is_left_out() {
+    let net = Net {
+        loss: 0,
+        dup: 0,
+        min_delay: 30,
+        jitter: 0,
+    };
+    let error = |s: &Sim| s.client.server_ticks(s.client_now()) as i64 - ticks(s.now) as i64;
+    for stall_ms in [1_100u64, 2_000] {
+        let mut sim = Sim::new(9, net, false);
+        sim.connect();
+        sim.run_until(20_000, |s| s.client.sync_rtt_ticks().is_some());
+        for _ in 0..600 {
+            sim.step();
+        }
+        until_a_sync_is_in_flight(&mut sim);
+        sim.frozen_until = sim.now + stall_ms;
+        let mut worst = 0;
+        for _ in 0..6_000 {
+            sim.step();
+            if sim.now >= sim.frozen_until {
+                worst = worst.max(error(&sim).abs());
+            }
+        }
+        assert!(
+            worst <= 3,
+            "{stall_ms} ms stall: the clock was {worst} ticks off"
+        );
+    }
+}
+
+/// The very first answer read after a stall has nothing quicker to be compared
+/// with and is taken; but it drops out of the average as soon as a quicker one
+/// comes, where it used to stay in it for the next 32.
+#[test]
+fn a_first_time_sync_read_after_a_stall_drops_out() {
+    let net = Net {
+        loss: 0,
+        dup: 0,
+        min_delay: 30,
+        jitter: 0,
+    };
+    let mut sim = Sim::new(9, net, false);
+    sim.connect();
+    until_a_sync_is_in_flight(&mut sim);
+    sim.frozen_until = sim.now + 1_100;
+    // Past the stall and two more syncs, 5 s apart.
+    for _ in 0..1_300 {
+        sim.step();
+    }
+    let error = sim.client.server_ticks(sim.client_now()) as i64 - ticks(sim.now) as i64;
+    assert!(error.abs() <= 3, "the clock was {error} ticks off");
 }
 
 #[test]
