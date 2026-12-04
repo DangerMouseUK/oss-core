@@ -447,6 +447,19 @@ pub(crate) fn read_entries<T: Wire>(r: &mut Reader<'_>, kind: u8) -> Result<Vec<
     Ok(v)
 }
 
+/// Reads as many whole fixed-size entries as the rest of the packet holds and
+/// leaves a shorter remainder unread, as the original client reads batched
+/// positions (nullspace `OnBatchedSmallPositionPacket`, MIT): a stray byte at the
+/// end costs nothing, where refusing the packet would lose every entry in it.
+pub(crate) fn read_whole_entries<T: Wire>(r: &mut Reader<'_>) -> Result<Vec<T>, DecodeError> {
+    let n = r.remaining() / T::SIZE;
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        v.push(T::read(r)?);
+    }
+    Ok(v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

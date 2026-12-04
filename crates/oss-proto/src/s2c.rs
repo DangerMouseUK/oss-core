@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use crate::DecodeError;
 use crate::common::{
     Brick, DamageData, LargeBatchedPosition, ObjectChange, ObjectToggle, PlayerData,
-    SmallBatchedPosition, read_entries,
+    SmallBatchedPosition, read_entries, read_whole_entries,
 };
 use crate::fixed_packet;
 use crate::position::{S2CPosition, S2CWeapon};
@@ -739,7 +739,15 @@ impl Packet for SpecData {
 }
 
 macro_rules! list_packet {
-    ($(#[$m:meta])* $name:ident = $ty:expr, $field:ident: $t:ty, $min:expr) => {
+    // How the entries are read: strictly (the default), or, with `whole_entries`,
+    // keeping every whole entry and ignoring a shorter remainder.
+    (@read $r:ident, $kind:expr) => {
+        read_entries(&mut $r, $kind)?
+    };
+    (@read $r:ident, $kind:expr, whole_entries) => {
+        read_whole_entries(&mut $r)?
+    };
+    ($(#[$m:meta])* $name:ident = $ty:expr, $field:ident: $t:ty, $min:expr $(, $mode:ident)?) => {
         $(#[$m])*
         #[derive(Debug, Clone, PartialEq, Eq, Default)]
         pub struct $name {
@@ -752,7 +760,7 @@ macro_rules! list_packet {
             #[allow(unused_comparisons)]
             fn decode(data: &[u8]) -> Result<Self, DecodeError> {
                 let mut r = expect_type(data, Self::TYPE)?;
-                let $field: Vec<$t> = read_entries(&mut r, Self::TYPE)?;
+                let $field: Vec<$t> = list_packet!(@read r, Self::TYPE $(, $mode)?);
                 if $field.len() < $min {
                     return Err(DecodeError::Truncated {
                         kind: Self::TYPE,
@@ -798,12 +806,18 @@ list_packet! {
     MoveObjects = kind::MOVE_OBJECTS, changes: ObjectChange, 1
 }
 list_packet! {
-    /// S2C `0x39`: several small positions (needs the batch-positions client feature).
-    BatchedSmallPositions = kind::BATCHED_SMALL_POSITION, entries: SmallBatchedPosition, 0
+    /// S2C `0x39`: several small positions (for clients with the batch-positions
+    /// feature; some zones send them regardless). A shorter remainder after the
+    /// last whole entry is ignored.
+    BatchedSmallPositions = kind::BATCHED_SMALL_POSITION, entries: SmallBatchedPosition, 0,
+        whole_entries
 }
 list_packet! {
-    /// S2C `0x3A`: several large positions (needs the batch-positions client feature).
-    BatchedLargePositions = kind::BATCHED_LARGE_POSITION, entries: LargeBatchedPosition, 0
+    /// S2C `0x3A`: several large positions (for clients with the batch-positions
+    /// feature; some zones send them regardless). A shorter remainder after the
+    /// last whole entry is ignored.
+    BatchedLargePositions = kind::BATCHED_LARGE_POSITION, entries: LargeBatchedPosition, 0,
+        whole_entries
 }
 
 /// One periodic reward entry.

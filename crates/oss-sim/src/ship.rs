@@ -163,6 +163,10 @@ pub struct Ship {
     /// the position each tick) instead of jumping to the reported position.
     pub lerp: Vel,
     pub lerp_ticks: u32,
+    /// Remote ships: the tick of the last position report's stamp (its arrival less
+    /// its age, leaving out the upload time). A ship not heard from for
+    /// [`crate::remote::SILENT_TICKS`] is hidden.
+    pub heard_tick: u32,
     /// Afterburners were burning energy on the last tick.
     pub afterburning: bool,
     /// -1 reverse, 0 none, 1 forward thrust on the last tick (for exhaust effects).
@@ -211,6 +215,7 @@ impl Ship {
             remote: false,
             lerp: Vel::default(),
             lerp_ticks: 0,
+            heard_tick: 0,
             flagger: false,
             turrets: 0,
             afterburning: false,

@@ -826,3 +826,58 @@ fn conformance_packet_vectors_are_current() {
         "packet encodings changed; regenerate with OSS_REGEN_VECTORS=1"
     );
 }
+
+/// A batched position packet with a stray remainder after its last whole entry
+/// keeps every whole entry, as the original client reads it; other entry lists
+/// stay strict.
+#[test]
+fn batched_positions_ignore_a_shorter_remainder() {
+    use oss_proto::Packet;
+    let motion = PackedMotion {
+        rotation: 12,
+        time: 0x155,
+        x: 4000,
+        y: 5000,
+        x_speed: -321,
+        y_speed: 654,
+    };
+    let small = s2c::BatchedSmallPositions {
+        entries: vec![
+            SmallBatchedPosition { pid: 5, motion },
+            SmallBatchedPosition { pid: 6, motion },
+        ],
+    };
+    let mut b = Vec::new();
+    small.encode(&mut b);
+    b.extend_from_slice(&[1, 2, 3]);
+    assert_eq!(
+        S2CPacket::decode(&b).unwrap(),
+        S2CPacket::BatchedSmallPositions(small)
+    );
+
+    let large = s2c::BatchedLargePositions {
+        entries: vec![LargeBatchedPosition {
+            pid: 300,
+            status: 0x21,
+            motion,
+        }],
+    };
+    let mut b = Vec::new();
+    large.encode(&mut b);
+    b.extend_from_slice(&[9; 10]);
+    assert_eq!(
+        S2CPacket::decode(&b).unwrap(),
+        S2CPacket::BatchedLargePositions(large)
+    );
+
+    // Less than one entry: none, and no error.
+    assert_eq!(
+        S2CPacket::decode(&[0x39, 1, 2]).unwrap(),
+        S2CPacket::BatchedSmallPositions(s2c::BatchedSmallPositions { entries: vec![] })
+    );
+
+    let mut b = Vec::new();
+    s2c::Bricks { bricks: vec![] }.encode(&mut b);
+    b.push(0);
+    assert!(S2CPacket::decode(&b).is_err(), "bricks stay strict");
+}

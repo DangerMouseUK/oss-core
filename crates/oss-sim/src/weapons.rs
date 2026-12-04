@@ -1002,8 +1002,13 @@ impl World {
         }
         ship.energy = 0;
         ship.vel = Vel::default();
+        // The explosion, then the arena's enter delay (nullspace `ShipController`,
+        // MIT): other clients hide a killed ship for both, so respawning sooner
+        // would leave it unseen for the difference.
         ship.state = ShipState::Dead {
-            respawn_tick: tick.wrapping_add(enter_delay),
+            respawn_tick: tick
+                .wrapping_add(enter_delay)
+                .wrapping_add(crate::remote::EXPLOSION_TICKS),
         };
         let pos = ship.pos;
         events.push(Event::ShipKilled {
