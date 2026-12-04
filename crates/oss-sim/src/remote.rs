@@ -245,6 +245,31 @@ impl World {
         }
     }
 
+    /// Fires the weapon of a report that was not taken (older than the last, or
+    /// badly stamped) as a taken report's would be fired, and then leaves the ship
+    /// as it was: the original client fires every weapon it is sent, whatever the
+    /// order (nullspace `WeaponManager::OnWeaponPacket`, MIT). Like a taken
+    /// report's, the shot leaves with the report's heading and velocity, from the
+    /// report's place if that is a jump away (a hidden ship, or 64 px or more), and
+    /// from where the ship is drawn if it is close. `age_ticks` and
+    /// `latency_ticks` are as for [`World::place_remote`].
+    pub fn fire_remote_from(
+        &mut self,
+        index: usize,
+        st: &RemoteState,
+        age_ticks: u32,
+        latency_ticks: u32,
+        w: RemoteWeapon,
+        events: &mut Vec<Event>,
+    ) {
+        let Some(ship) = self.ships.get(index).cloned() else {
+            return;
+        };
+        self.place_remote(index, st, age_ticks, latency_ticks);
+        self.fire_remote(index, w, events);
+        self.ships[index] = ship;
+    }
+
     /// Recreates a weapon fired by ship `index` (already placed with
     /// [`World::set_remote_state`] at the moment of firing).
     pub fn fire_remote(&mut self, index: usize, w: RemoteWeapon, events: &mut Vec<Event>) {
@@ -928,5 +953,19 @@ mod tests {
             0,
         );
         assert!(!w.ships[i].is_alive());
+    }
+
+    /// A shot from a report not taken leaves from where that report says, and
+    /// the ship stays where it was.
+    #[test]
+    fn a_shot_from_a_report_not_taken_leaves_from_the_report() {
+        let mut w = world();
+        let i = w.add_remote_ship(7, 2, 1);
+        w.set_remote_state(i, &at(8000), 0);
+        let before = w.ships[i].clone();
+        w.fire_remote_from(i, &at(9000), 0, 0, gun(), &mut Vec::new());
+        let shot = w.projectiles.last().expect("fired").pos.pixels();
+        assert!((shot.x - 9000).abs() < 40, "from x {}", shot.x);
+        assert_eq!(w.ships[i], before, "the ship is untouched");
     }
 }
